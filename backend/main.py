@@ -1,0 +1,447 @@
+"""
+Главный модуль FastAPI приложения
+Мониторинг конкурентов - MVP ассистент
+"""
+import base64
+import time
+import logging
+from fastapi import FastAPI, UploadFile, File, HTTPException, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
+from fastapi.responses import FileResponse
+import uvicorn
+
+from backend.config import settings
+from backend.models.schemas import (
+    TextAnalysisRequest,
+    ImageAnalysisRequest,
+    TextAnalysisResponse,
+    ImageAnalysisResponse,
+    ParseDemoRequest,
+    ParseDemoResponse,
+    ParsedContent,
+    HistoryResponse,
+    TextReferenceAdd,
+    ImageReferenceAdd,
+    WebsiteReferenceAdd,
+    ReferencesResponse,
+    ReferenceItem
+)
+from backend.services.openai_service import openai_service
+from backend.services.parser_service import parser_service
+from backend.services.history_service import history_service
+from backend.services.references_service import references_service
+
+# Логгер для API
+logger = logging.getLogger("competitor_monitor.api")
+
+# Инициализация приложения
+logger.info("=" * 60)
+logger.info("🚀 ЗАПУСК ПРИЛОЖЕНИЯ: Мониторинг конкурентов")
+logger.info("=" * 60)
+
+app = FastAPI(
+    title="Мониторинг конкурентов",
+    description="MVP ассистент для анализа конкурентов с поддержкой текста и изображений",
+    version="1.0.0",
+    docs_url="/docs",
+    redoc_url="/redoc"
+)
+
+# CORS для работы с фронтендом
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+logger.info("CORS middleware добавлен ✓")
+
+
+# === Middleware для логирования запросов ===
+
+@app.middleware("http")
+async def log_requests(request: Request, call_next):
+    """Логирование всех HTTP запросов"""
+    start_time = time.time()
+    
+    # Логируем входящий запрос
+    logger.info(f"➡️  {request.method} {request.url.path}")
+    if request.query_params:
+        logger.debug(f"    Query params: {dict(request.query_params)}")
+    
+    # Выполняем запрос
+    response = await call_next(request)
+    
+    # Логируем ответ
+    elapsed = time.time() - start_time
+    status_emoji = "✅" if response.status_code < 400 else "❌"
+    logger.info(f"{status_emoji} {request.method} {request.url.path} -> {response.status_code} ({elapsed:.3f}s)")
+    
+    return response
+
+
+# === События жизненного цикла ===
+
+@app.on_event("startup")
+async def startup_event():
+    """Событие при запуске сервера"""
+    logger.info("=" * 60)
+    logger.info("🟢 СЕРВЕР ЗАПУЩЕН")
+    logger.info(f"  Адрес: http://{settings.api_host}:{settings.api_port}")
+    logger.info(f"  Документация: http://localhost:{settings.api_port}/docs")
+    logger.info(f"  Модель текста: {settings.openai_model}")
+    logger.info(f"  Модель vision: {settings.openai_vision_model}")
+    logger.info("=" * 60)
+
+
+@app.on_event("shutdown")
+async def shutdown_event():
+    """Закрытие ресурсов при остановке сервера"""
+    logger.info("=" * 60)
+    logger.info("🔴 ОСТАНОВКА СЕРВЕРА")
+    logger.info("  Закрытие Parser сервиса...")
+    await parser_service.close()
+    logger.info("  ✓ Все ресурсы освобождены")
+    logger.info("=" * 60)
+
+
+# === Эндпоинты ===
+
+@app.get("/")
+async def root():
+    """Главная страница - отдаём фронтенд"""
+    logger.debug("Запрос главной страницы")
+    return FileResponse("frontend/index.html")
+
+
+@app.post("/analyze_text", response_model=TextAnalysisResponse)
+async def analyze_text(request: TextAnalysisRequest):
+    """
+    Анализ текста конкурента
+    """
+    logger.info("=" * 50)
+    logger.info("ANALYSIS OF TEXT")
+    logger.info(f"  Text length: {len(request.text)} chars")
+    logger.info(f"  Preview: {request.text[:80]}...")
+    logger.info(f"  References: {len(request.reference_ids)}")
+    
+    try:
+        start_time = time.time()
+        
+        analysis = await openai_service.analyze_text(request.text, request.reference_ids)
+        
+        elapsed = time.time() - start_time
+        logger.info(f"  ✓ Анализ завершён за {elapsed:.2f} сек")
+        
+        # Сохраняем в историю
+        logger.info("  💾 Сохранение в историю...")
+        history_service.add_entry(
+            request_type="text",
+            request_summary=request.text[:100] + "..." if len(request.text) > 100 else request.text,
+            response_summary=analysis.summary,
+            full_request=request.text,
+            full_response=analysis.model_dump()
+        )
+        
+        logger.info("  ✅ УСПЕХ: Анализ текста завершён")
+        logger.info("=" * 50)
+        
+        return TextAnalysisResponse(
+            success=True,
+            analysis=analysis
+        )
+    except Exception as e:
+        logger.error(f"  ❌ ОШИБКА: {e}")
+        logger.error("=" * 50)
+        return TextAnalysisResponse(
+            success=False,
+            error=str(e)
+        )
+
+
+@app.post("/analyze_image", response_model=ImageAnalysisResponse)
+async def analyze_image(request: ImageAnalysisRequest):
+    """
+    Анализ изображения конкурента
+    """
+    logger.info("=" * 50)
+    logger.info("ANALYSIS OF IMAGE")
+    logger.info(f"  Image size: {len(request.image_base64)} chars")
+    logger.info(f"  MIME type: {request.mime_type}")
+    logger.info(f"  References: {len(request.reference_ids)}")
+    
+    try:
+        start_time = time.time()
+        
+        logger.info("  Sending to analysis...")
+        analysis = await openai_service.analyze_image(
+            image_base64=request.image_base64,
+            mime_type=request.mime_type,
+            reference_ids=request.reference_ids
+        )
+        
+        elapsed = time.time() - start_time
+        logger.info(f"  Analysis completed in {elapsed:.2f} sec")
+        
+        history_service.add_entry(
+            request_type="image",
+            request_summary="Image analysis",
+            response_summary=analysis.description[:200] if analysis.description else "Image analysis",
+            full_request=request.mime_type,
+            full_response=analysis.model_dump()
+        )
+        
+        logger.info("  SUCCESS: Image analysis completed")
+        logger.info("=" * 50)
+        
+        return ImageAnalysisResponse(
+            success=True,
+            analysis=analysis
+        )
+    except Exception as e:
+        logger.error(f"  ERROR: {e}")
+        logger.error("=" * 50)
+        return ImageAnalysisResponse(
+            success=False,
+            error=str(e)
+        )
+
+
+@app.post("/parse_demo", response_model=ParseDemoResponse)
+async def parse_demo(request: ParseDemoRequest):
+    """
+    Парсинг и анализ сайта конкурента через Chrome
+    """
+    logger.info("=" * 50)
+    logger.info("🌐 API: ПАРСИНГ САЙТА")
+    logger.info(f"  URL: {request.url}")
+    
+    try:
+        total_start = time.time()
+        
+        # Открываем страницу в Chrome и делаем скриншот
+        logger.info("  🔍 Запуск парсинга...")
+        parse_start = time.time()
+        title, h1, first_paragraph, screenshot_bytes, error = await parser_service.parse_url(request.url)
+        parse_elapsed = time.time() - parse_start
+        logger.info(f"  ✓ Парсинг завершён за {parse_elapsed:.2f} сек")
+        
+        if error:
+            logger.error(f"  ❌ Ошибка парсинга: {error}")
+            logger.info("=" * 50)
+            return ParseDemoResponse(
+                success=False,
+                error=error
+            )
+        
+        logger.info(f"  📌 Title: {title[:50] if title else 'N/A'}...")
+        logger.info(f"  📌 H1: {h1[:50] if h1 else 'N/A'}...")
+        logger.info(f"  📌 Screenshot: {len(screenshot_bytes) / 1024:.1f} KB" if screenshot_bytes else "  📌 Screenshot: N/A")
+        
+        # Конвертируем скриншот в base64
+        screenshot_base64 = parser_service.screenshot_to_base64(screenshot_bytes) if screenshot_bytes else None
+        
+        # Анализируем сайт через Vision API (скриншот + контекст)
+        logger.info("  AI analysis...")
+        ai_start = time.time()
+        
+        if screenshot_base64:
+            analysis = await openai_service.analyze_website_screenshot(
+                screenshot_base64=screenshot_base64,
+                url=request.url,
+                title=title,
+                h1=h1,
+                first_paragraph=first_paragraph,
+                reference_ids=request.reference_ids
+            )
+        else:
+            logger.warning("  Screenshot not available, using text analysis")
+            analysis = await openai_service.analyze_parsed_content(
+                title=title,
+                h1=h1,
+                paragraph=first_paragraph,
+                reference_ids=request.reference_ids
+            )
+        
+        ai_elapsed = time.time() - ai_start
+        logger.info(f"  ✓ AI анализ завершён за {ai_elapsed:.2f} сек")
+        
+        parsed_content = ParsedContent(
+            url=request.url,
+            title=title,
+            h1=h1,
+            first_paragraph=first_paragraph,
+            analysis=analysis
+        )
+        
+        # Сохраняем в историю
+        logger.info("  💾 Сохранение в историю...")
+        history_service.add_entry(
+            request_type="parse",
+            request_summary=f"URL: {request.url}",
+            response_summary=analysis.summary[:100] if analysis.summary else f"Title: {title or 'N/A'}",
+            full_request=request.url,
+            full_response=analysis.model_dump()
+        )
+        
+        total_elapsed = time.time() - total_start
+        logger.info(f"  ✅ УСПЕХ: Парсинг и анализ завершён за {total_elapsed:.2f} сек")
+        logger.info(f"    - Парсинг: {parse_elapsed:.2f} сек")
+        logger.info(f"    - AI анализ: {ai_elapsed:.2f} сек")
+        logger.info("=" * 50)
+        
+        return ParseDemoResponse(
+            success=True,
+            data=parsed_content
+        )
+    except Exception as e:
+        logger.error(f"  ❌ ОШИБКА: {e}")
+        logger.error("=" * 50)
+        return ParseDemoResponse(
+            success=False,
+            error=str(e)
+        )
+
+
+@app.get("/history", response_model=HistoryResponse)
+async def get_history():
+    """
+    Получить историю последних 10 запросов
+    """
+    logger.info("📋 API: Получение истории")
+    items = history_service.get_history()
+    logger.info(f"  Записей: {len(items)}")
+    return HistoryResponse(
+        items=items,
+        total=len(items)
+    )
+
+
+@app.delete("/history")
+async def clear_history():
+    """
+    Очистить историю запросов
+    """
+    logger.info("🗑️ API: Очистка истории")
+    history_service.clear_history()
+    logger.info("  ✓ История очищена")
+    return {"success": True, "message": "История очищена"}
+
+
+@app.get("/health")
+async def health_check():
+    """Проверка работоспособности сервиса"""
+    logger.debug("Health check")
+    return {
+        "status": "healthy",
+        "service": "Competitor Monitor",
+        "version": "1.0.0"
+    }
+
+
+# === Референсы ===
+
+@app.post("/references/text", response_model=ReferenceItem)
+async def add_text_reference(request: TextReferenceAdd):
+    """Добавить текстовый референс"""
+    logger.info("=" * 50)
+    logger.info("API: Add text reference")
+    logger.info(f"  Name: {request.name}")
+    logger.info(f"  Content length: {len(request.content)}")
+    
+    try:
+        reference = references_service.add_text_reference(
+            name=request.name,
+            content=request.content
+        )
+        logger.info("  Reference added successfully")
+        logger.info("=" * 50)
+        return reference
+    except Exception as e:
+        logger.error(f"  Error: {e}")
+        logger.error("=" * 50)
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.post("/references/image", response_model=ReferenceItem)
+async def add_image_reference(request: ImageReferenceAdd):
+    """Добавить референс-изображение"""
+    logger.info("=" * 50)
+    logger.info("API: Add image reference")
+    logger.info(f"  Name: {request.name}")
+    logger.info(f"  Image size: {len(request.image_base64)} chars")
+    
+    try:
+        reference = references_service.add_image_reference(
+            name=request.name,
+            image_base64=request.image_base64
+        )
+        logger.info("  Reference added successfully")
+        logger.info(f"  Reference ID: {reference.id}")
+        logger.info("=" * 50)
+        return reference
+    except Exception as e:
+        logger.error(f"  Error: {e}")
+        logger.error("=" * 50)
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.post("/references/website", response_model=ReferenceItem)
+async def add_website_reference(request: WebsiteReferenceAdd):
+    """Добавить website референс"""
+    logger.info("=" * 50)
+    logger.info("API: Add website reference")
+    logger.info(f"  Name: {request.name}")
+    logger.info(f"  URL: {request.url}")
+    
+    try:
+        reference = references_service.add_website_reference(
+            name=request.name,
+            url=request.url
+        )
+        logger.info("  Reference added successfully")
+        logger.info("=" * 50)
+        return reference
+    except Exception as e:
+        logger.error(f"  Error: {e}")
+        logger.error("=" * 50)
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.get("/references", response_model=ReferencesResponse)
+async def get_references():
+    """Получить все референсы"""
+    logger.info("API: Get all references")
+    items = references_service.get_references()
+    logger.info(f"  Total: {len(items)}")
+    return ReferencesResponse(
+        items=items,
+        total=len(items)
+    )
+
+
+@app.delete("/references/{ref_id}")
+async def delete_reference(ref_id: str):
+    """Удалить референс"""
+    logger.info(f"API: Delete reference {ref_id}")
+    success = references_service.delete_reference(ref_id)
+    if success:
+        return {"success": True, "message": "Reference deleted"}
+    raise HTTPException(status_code=404, detail="Reference not found")
+
+
+# Статические файлы для фронтенда
+app.mount("/static", StaticFiles(directory="frontend"), name="static")
+logger.info("Статические файлы подключены: /static -> frontend/")
+
+
+if __name__ == "__main__":
+    uvicorn.run(
+        "backend.main:app",
+        host=settings.api_host,
+        port=settings.api_port,
+        reload=True
+    )
